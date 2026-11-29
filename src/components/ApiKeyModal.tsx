@@ -62,54 +62,71 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
     }
 
     setTestState({ tone: 'info', msg: '正在向 Google Street View 測試基隆火車站座標…' });
-    resetGoogleMapsLoader();
-    onSaveApiKey(key);
-    const res = await loadGoogleStreetViewLib(key);
-    if (!res.ok || !res.lib) {
-      setTestState({ tone: 'err', msg: res.error || '無法載入 Google Street View SDK' });
-      return;
-    }
-
-    let settled = false;
-    const finishTest = (tone: 'ok' | 'err', msg: string) => {
-      if (settled) return;
-      settled = true;
-      window.clearTimeout(timer);
-      unsubAuth();
-      setTestState({ tone, msg });
-    };
-
-    const unsubAuth = onGoogleAuthFailure(() => {
-      finishTest(
-        'err',
-        `❌ Google 拒絕此網址或金鑰（gm_authFailure）！請至 Google Cloud Console 的 API 金鑰「網站限制」加入：${window.location.origin}/*`
-      );
-    });
-
-    const timer = window.setTimeout(() => {
-      finishTest(
-        'err',
-        `❌ Google 街景測試逾時！請確認此 Key 已啟用 Maps JavaScript API、綁定計費帳戶，並在網站限制加入 ${window.location.origin}/*`
-      );
-    }, 5500);
-
     try {
+      resetGoogleMapsLoader();
+      onSaveApiKey(key);
+      const res = await loadGoogleStreetViewLib(key);
+      if (!res.ok || !res.lib) {
+        setTestState({ tone: 'err', msg: res.error || '無法載入 Google Street View SDK' });
+        return;
+      }
+
+      let settled = false;
+      let timer: number | undefined;
+      let unsubAuth: (() => void) | undefined;
+
+      const finishTest = (tone: 'ok' | 'err', msg: string) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) window.clearTimeout(timer);
+        if (unsubAuth) unsubAuth();
+        setTestState({ tone, msg });
+      };
+
+      timer = window.setTimeout(() => {
+        finishTest(
+          'err',
+          `❌ Google 街景測試逾時！請確認此 Key 已啟用 Maps JavaScript API、綁定計費帳戶，並在網站限制加入 ${window.location.origin}/*`
+        );
+      }, 5500);
+
+      unsubAuth = onGoogleAuthFailure(() => {
+        finishTest(
+          'err',
+          `❌ Google 拒絕此網址或金鑰（gm_authFailure）！請至 Google Cloud Console 的 API 金鑰「網站限制」加入：${window.location.origin}/*`
+        );
+      });
+
       const sv = new res.lib.StreetViewService();
-      sv.getPanorama({ location: { lat: 25.1319, lng: 121.7392 }, radius: 500 }, (data, status) => {
-        if (status === 'OK' && data?.location?.pano) {
-          finishTest(
-            'ok',
-            `✅ 連線成功！已取得基隆火車站真實 Google 街景（${data.location.description || data.location.pano}），現在步行與實景都會顯示真正 Google 街景！`
-          );
-        } else {
+      const maybePromise = (sv.getPanorama as unknown as (...args: unknown[]) => unknown)(
+        { location: { lat: 25.1319, lng: 121.7392 }, radius: 500 },
+        (data: { location?: { pano?: string; description?: string } } | null, status: string) => {
+          if (status === 'OK' && data?.location?.pano) {
+            finishTest(
+              'ok',
+              `✅ 連線成功！已取得基隆火車站真實 Google 街景（${data.location.description || data.location.pano}），現在步行與實景都會顯示真正 Google 街景！`
+            );
+          } else {
+            finishTest(
+              'err',
+              `❌ Google 回應錯誤碼：${status}（請確認此 Key 已啟用 Maps JavaScript API、綁定計費帳戶，且網站限制允許 ${window.location.origin}/*）`
+            );
+          }
+        }
+      );
+      if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === 'function') {
+        (maybePromise as Promise<unknown>).catch((err) => {
           finishTest(
             'err',
-            `❌ Google 回應錯誤碼：${status}（請確認此 Key 已啟用 Maps JavaScript API、綁定計費帳戶，且網站限制允許 ${window.location.origin}/*）`
+            `❌ Google 街景測試被拒絕：${err instanceof Error ? err.message : String(err)}（請確認網站限制已加入 ${window.location.origin}/*）`
           );
-        }
-      });
+        });
+      }
     } catch (err) {
-      finishTest('err', `❌ 測試街景失敗：${err instanceof Error ? err.message : String(err)}`);
+      setTestState({
+        tone: 'err',
+        msg: `❌ 測試街景發生例外：${err instanceof Error ? err.message : String(err)}`,
+      });
     }
   };
 

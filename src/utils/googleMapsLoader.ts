@@ -211,36 +211,53 @@ export function loadGoogleStreetViewLib(
 
   loadingPromise = new Promise((resolve) => {
     let settled = false;
+    let timeout: number | undefined;
+    let unsubAuth: (() => void) | undefined;
+
     const finish = (res: { ok: boolean; lib?: LoadedStreetViewLib; error?: string }) => {
       if (settled) return;
       settled = true;
-      window.clearTimeout(timeout);
-      unsubAuth();
+      if (timeout !== undefined) window.clearTimeout(timeout);
+      if (unsubAuth) unsubAuth();
       resolve(res);
     };
 
-    const unsubAuth = onGoogleAuthFailure(() => {
-      finish({ ok: false, error: getAuthFailureMessage() });
-    });
-
-    // If script already exists for the same key and google.maps is ready, resolve immediately
-    if (window.google?.maps) {
-      resolveStreetViewLibrary().then(finish);
-      return;
-    }
-
-    const existing = document.getElementById('keelung-gmaps-sdk');
-    if (existing) existing.remove();
-
-    const timeout = window.setTimeout(() => {
+    timeout = window.setTimeout(() => {
       finish({
         ok: false,
         error: '載入 Google Maps API 逾時（請確認網路可連線 maps.googleapis.com，且金鑰未封鎖目前網址）。',
       });
     }, 6000);
 
+    unsubAuth = onGoogleAuthFailure(() => {
+      finish({ ok: false, error: getAuthFailureMessage() });
+    });
+
+    // If script already exists for the same key and google.maps is ready, resolve immediately
+    if (window.google?.maps) {
+      resolveStreetViewLibrary()
+        .then(finish)
+        .catch((err) =>
+          finish({
+            ok: false,
+            error: `初始化 StreetView 失敗：${err instanceof Error ? err.message : String(err)}`,
+          })
+        );
+      return;
+    }
+
+    const existing = document.getElementById('keelung-gmaps-sdk');
+    if (existing) existing.remove();
+
     window.__keelungGmapsReady = () => {
-      resolveStreetViewLibrary().then(finish);
+      resolveStreetViewLibrary()
+        .then(finish)
+        .catch((err) =>
+          finish({
+            ok: false,
+            error: `初始化 StreetView 失敗：${err instanceof Error ? err.message : String(err)}`,
+          })
+        );
     };
 
     const script = document.createElement('script');

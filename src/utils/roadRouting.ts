@@ -67,16 +67,19 @@ export async function fetchRealRoadRoute(
 
         const gRoute = await new Promise<RealRoadRoute | null>((resolve) => {
           let settled = false;
+          let timer: number | undefined;
+          let unsubAuth: (() => void) | undefined;
+
           const finish = (val: RealRoadRoute | null) => {
             if (settled) return;
             settled = true;
-            window.clearTimeout(timer);
-            unsubAuth();
+            if (timer !== undefined) window.clearTimeout(timer);
+            if (unsubAuth) unsubAuth();
             resolve(val);
           };
 
-          const timer = window.setTimeout(() => finish(null), 2500);
-          const unsubAuth = onGoogleAuthFailure(() => finish(null));
+          timer = window.setTimeout(() => finish(null), 2500);
+          unsubAuth = onGoogleAuthFailure(() => finish(null));
 
           try {
             const maybePromise = svc.route(
