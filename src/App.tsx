@@ -217,8 +217,10 @@ export function App() {
     });
   };
 
+  const isStartingTransitRef = useRef(false);
+
   const handleNavigateToNode = async (targetNodeId: string, mode: TransportMode) => {
-    if (activeTransit || targetNodeId === gameState.currentNodeId) return;
+    if (activeTransit || isStartingTransitRef.current || targetNodeId === gameState.currentNodeId) return;
     const path = findShortestPath(gameState.currentNodeId, targetNodeId);
     if (path.length < 2) return;
 
@@ -230,8 +232,23 @@ export function App() {
       .map((id) => MAP_NODE_MAP[id]?.coords)
       .filter((c): c is [number, number] => Boolean(c));
 
-    // Fetch real curved Keelung road polyline (Google Directions -> OSRM real streets -> fallback)
-    const realRoute = await fetchRealRoadRoute(coordsList, mode, gameState.googleMapsApiKey);
+    isStartingTransitRef.current = true;
+    let resolvedRoadPoints: Array<[number, number]> = coordsList;
+    try {
+      // Hard 4.5s upper bound so departure can NEVER freeze even if Google Maps API / OSRM stalls!
+      const realRoute = await Promise.race([
+        fetchRealRoadRoute(coordsList, mode, gameState.googleMapsApiKey),
+        new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 4500)),
+      ]);
+      if (realRoute && realRoute.points.length >= 2) {
+        resolvedRoadPoints = realRoute.points;
+      }
+    } catch {
+      resolvedRoadPoints = coordsList;
+    } finally {
+      isStartingTransitRef.current = false;
+    }
+
     const metrics = calculateRouteTimeMetrics(coordsList, mode);
 
     setGameState((prev) => ({
@@ -241,7 +258,6 @@ export function App() {
     }));
 
     setRoadsideEncounters([]);
-    const resolvedRoadPoints = realRoute.points.length >= 2 ? realRoute.points : coordsList;
     setTransitLivePos(resolvedRoadPoints[0] || null);
     setTransitProgressRatio(0);
     setActiveTransit({

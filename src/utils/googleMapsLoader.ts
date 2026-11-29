@@ -53,7 +53,7 @@ export interface GoogleDirectionsService {
       } | null,
       status: string
     ) => void
-  ) => void;
+  ) => unknown;
 }
 
 declare global {
@@ -73,42 +73,91 @@ declare global {
 let loadedKey: string | null = null;
 let loadingPromise: Promise<{ ok: boolean; lib?: LoadedStreetViewLib; error?: string }> | null = null;
 let authFailed = false;
+const authFailureListeners = new Set<() => void>();
 
 export function hasGoogleAuthFailed(): boolean {
   return authFailed;
 }
 
+export function onGoogleAuthFailure(listener: () => void): () => void {
+  authFailureListeners.add(listener);
+  if (authFailed) {
+    try {
+      listener();
+    } catch {
+      // ignore
+    }
+  }
+  return () => {
+    authFailureListeners.delete(listener);
+  };
+}
+
+export function getLoadedGoogleMapsKey(): string | null {
+  return loadedKey;
+}
+
 export function resetGoogleMapsLoader() {
-  loadedKey = null;
   loadingPromise = null;
   authFailed = false;
 }
 
+function getAuthFailureMessage(): string {
+  const origin = typeof window !== 'undefined' ? window.location.origin : '目前網站';
+  return `Google 驗證失敗（gm_authFailure）：請確認 API Key 正確、已啟用 Maps JavaScript API、已綁定計費帳戶，並在 Google Cloud 金鑰「網站限制」允許 ${origin}/*。`;
+}
+
+function raceWithTimeout<T>(promise: Promise<T>, ms: number, onTimeout: () => T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    let settled = false;
+    const finish = (val: T) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve(val);
+    };
+    const timer = window.setTimeout(() => finish(onTimeout()), ms);
+    promise.then(finish).catch(() => finish(onTimeout()));
+  });
+}
+
 async function resolveStreetViewLibrary(): Promise<{ ok: boolean; lib?: LoadedStreetViewLib; error?: string }> {
   if (authFailed) {
-    return {
-      ok: false,
-      error: 'Google 驗證失敗（gm_authFailure）：請確認 API Key 正確、已啟用 Maps JavaScript API、已綁定計費帳戶，且未封鎖 localhost:5173。',
-    };
+    return { ok: false, error: getAuthFailureMessage() };
   }
   const gmaps = window.google?.maps;
   if (!gmaps) {
     return { ok: false, error: '無法載入 Google Maps JS SDK，請檢查網路連線。' };
   }
 
-  // Prefer modern Google Maps JS importLibrary('streetView')
+  // Prefer modern Google Maps JS importLibrary('streetView') with strict timeout
   if (typeof gmaps.importLibrary === 'function') {
-    try {
-      const svLib = (await gmaps.importLibrary('streetView')) as unknown as LoadedStreetViewLib;
-      if (svLib?.StreetViewPanorama && svLib?.StreetViewService) {
-        return { ok: true, lib: svLib };
-      }
-    } catch (err) {
-      return {
+    const svRes = await raceWithTimeout<{ ok: boolean; lib?: LoadedStreetViewLib; error?: string }>(
+      (async () => {
+        try {
+          const svLib = (await gmaps.importLibrary!('streetView')) as unknown as LoadedStreetViewLib;
+          if (authFailed) return { ok: false, error: getAuthFailureMessage() };
+          if (svLib?.StreetViewPanorama && svLib?.StreetViewService) {
+            return { ok: true, lib: svLib };
+          }
+          return { ok: false, error: 'Google Maps SDK 未回傳 StreetViewPanorama 介面。' };
+        } catch (err) {
+          return {
+            ok: false,
+            error: `載入 StreetView 模組失敗：${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+      })(),
+      4500,
+      () => ({
         ok: false,
-        error: `載入 StreetView 模組失敗：${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
+        error: authFailed
+          ? getAuthFailureMessage()
+          : '載入 Google StreetView 模組逾時（請確認 API Key 網域白名單設定）。',
+      })
+    );
+    if (svRes.ok) return svRes;
+    if (authFailed) return svRes;
   }
 
   // Classic fallback
@@ -137,25 +186,61 @@ export function loadGoogleStreetViewLib(
     return loadingPromise;
   }
 
+  // If Google Maps SDK was ALREADY injected into this page with a DIFFERENT key,
+  // re-injecting a second Google Maps script causes Google SDK to reject / hang.
+  if (loadedKey && loadedKey !== cleanKey && window.google?.maps) {
+    return Promise.resolve({
+      ok: false,
+      error: '已更新為新的 API Key！因 Google Maps SDK 單頁僅載入一次，請重新整理網頁套用新金鑰。',
+    });
+  }
+
   authFailed = false;
   loadedKey = cleanKey;
 
   window.gm_authFailure = () => {
     authFailed = true;
+    authFailureListeners.forEach((fn) => {
+      try {
+        fn();
+      } catch {
+        // ignore
+      }
+    });
   };
 
   loadingPromise = new Promise((resolve) => {
-    // If already loaded with the same key
+    let settled = false;
+    const finish = (res: { ok: boolean; lib?: LoadedStreetViewLib; error?: string }) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeout);
+      unsubAuth();
+      resolve(res);
+    };
+
+    const unsubAuth = onGoogleAuthFailure(() => {
+      finish({ ok: false, error: getAuthFailureMessage() });
+    });
+
+    // If script already exists for the same key and google.maps is ready, resolve immediately
+    if (window.google?.maps) {
+      resolveStreetViewLibrary().then(finish);
+      return;
+    }
+
     const existing = document.getElementById('keelung-gmaps-sdk');
     if (existing) existing.remove();
 
     const timeout = window.setTimeout(() => {
-      resolve({ ok: false, error: '載入 Google Maps API 逾時（請確認網路或代理伺服器可連線 maps.googleapis.com）。' });
-    }, 12000);
+      finish({
+        ok: false,
+        error: '載入 Google Maps API 逾時（請確認網路可連線 maps.googleapis.com，且金鑰未封鎖目前網址）。',
+      });
+    }, 6000);
 
     window.__keelungGmapsReady = () => {
-      window.clearTimeout(timeout);
-      resolveStreetViewLibrary().then(resolve);
+      resolveStreetViewLibrary().then(finish);
     };
 
     const script = document.createElement('script');
@@ -166,8 +251,7 @@ export function loadGoogleStreetViewLib(
       cleanKey
     )}&v=weekly&loading=async&language=zh-TW&region=TW&callback=__keelungGmapsReady`;
     script.onerror = () => {
-      window.clearTimeout(timeout);
-      resolve({ ok: false, error: '無法下載 maps.googleapis.com 腳本（可能被防火牆或網路阻擋）。' });
+      finish({ ok: false, error: '無法下載 maps.googleapis.com 腳本（可能被防火牆或網路阻擋）。' });
     };
     document.head.appendChild(script);
   });
@@ -178,25 +262,33 @@ export function loadGoogleStreetViewLib(
 export async function loadGoogleRoutesLib(
   apiKey: string
 ): Promise<{ ok: boolean; DirectionsService?: new () => GoogleDirectionsService }> {
+  if (authFailed) return { ok: false };
   const base = await loadGoogleStreetViewLib(apiKey);
-  if (!base.ok || !window.google?.maps) return { ok: false };
-  try {
-    if (typeof window.google.maps.importLibrary === 'function') {
-      const lib = (await window.google.maps.importLibrary('routes')) as {
-        DirectionsService?: new () => GoogleDirectionsService;
-      };
-      if (lib?.DirectionsService) {
-        return { ok: true, DirectionsService: lib.DirectionsService };
+  if (!base.ok || authFailed || !window.google?.maps) return { ok: false };
+
+  return raceWithTimeout<{ ok: boolean; DirectionsService?: new () => GoogleDirectionsService }>(
+    (async () => {
+      try {
+        if (typeof window.google?.maps?.importLibrary === 'function') {
+          const lib = (await window.google.maps.importLibrary('routes')) as {
+            DirectionsService?: new () => GoogleDirectionsService;
+          };
+          if (!authFailed && lib?.DirectionsService) {
+            return { ok: true, DirectionsService: lib.DirectionsService };
+          }
+        }
+        const classic = (window.google?.maps as unknown as {
+          DirectionsService?: new () => GoogleDirectionsService;
+        })?.DirectionsService;
+        if (!authFailed && classic) return { ok: true, DirectionsService: classic };
+      } catch {
+        return { ok: false };
       }
-    }
-    const classic = (window.google.maps as unknown as {
-      DirectionsService?: new () => GoogleDirectionsService;
-    }).DirectionsService;
-    if (classic) return { ok: true, DirectionsService: classic };
-  } catch {
-    return { ok: false };
-  }
-  return { ok: false };
+      return { ok: false };
+    })(),
+    2500,
+    () => ({ ok: false })
+  );
 }
 
 /** Calculate forward compass heading (0-359 deg) from GPS point A to GPS point B */

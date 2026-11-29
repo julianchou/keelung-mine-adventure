@@ -1,6 +1,11 @@
 import React, { useState } from 'react';
 import { CheckCircle2, KeyRound, RotateCcw, ShieldCheck, X } from 'lucide-react';
-import { loadGoogleStreetViewLib, resetGoogleMapsLoader } from '../utils/googleMapsLoader';
+import {
+  getLoadedGoogleMapsKey,
+  loadGoogleStreetViewLib,
+  onGoogleAuthFailure,
+  resetGoogleMapsLoader,
+} from '../utils/googleMapsLoader';
 import { sound } from '../utils/sound';
 
 interface ApiKeyModalProps {
@@ -22,8 +27,19 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
 
   const handleSave = () => {
     sound.playClick();
+    const nextKey = draftKey.trim();
+    const prevLoadedKey = getLoadedGoogleMapsKey();
     resetGoogleMapsLoader();
-    onSaveApiKey(draftKey.trim());
+    onSaveApiKey(nextKey);
+
+    // If Google Maps SDK was already loaded with a different key in this browser tab,
+    // reload once cleanly so Google's single-instance JS SDK initializes with the new key!
+    if (prevLoadedKey && prevLoadedKey !== nextKey) {
+      setSavedNotice('已儲存新 API Key！正在重新載入頁面套用新金鑰…');
+      setTimeout(() => window.location.reload(), 650);
+      return;
+    }
+
     setSavedNotice('設定已儲存！正在重新初始化 Google Street View 連線…');
     setTimeout(() => setSavedNotice(null), 2600);
   };
@@ -34,6 +50,17 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
       setTestState({ tone: 'err', msg: '請先貼入 Google Maps API Key！' });
       return;
     }
+    const prevLoadedKey = getLoadedGoogleMapsKey();
+    if (prevLoadedKey && prevLoadedKey !== key) {
+      onSaveApiKey(key);
+      setTestState({
+        tone: 'info',
+        msg: '偵測到更換了新的 API Key，正在重新整理頁面以載入新金鑰，載入後即可測試與使用！',
+      });
+      setTimeout(() => window.location.reload(), 700);
+      return;
+    }
+
     setTestState({ tone: 'info', msg: '正在向 Google Street View 測試基隆火車站座標…' });
     resetGoogleMapsLoader();
     onSaveApiKey(key);
@@ -42,20 +69,48 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
       setTestState({ tone: 'err', msg: res.error || '無法載入 Google Street View SDK' });
       return;
     }
-    const sv = new res.lib.StreetViewService();
-    sv.getPanorama({ location: { lat: 25.1319, lng: 121.7392 }, radius: 500 }, (data, status) => {
-      if (status === 'OK' && data?.location?.pano) {
-        setTestState({
-          tone: 'ok',
-          msg: `✅ 連線成功！已取得基隆火車站真實 Google 街景（${data.location.description || data.location.pano}），現在步行與實景都會顯示真正 Google 街景！`,
-        });
-      } else {
-        setTestState({
-          tone: 'err',
-          msg: `❌ Google 回應錯誤碼：${status}（請確認此 Key 已於 Google Cloud 啟用 Maps JavaScript API 並綁定計費帳戶）`,
-        });
-      }
+
+    let settled = false;
+    const finishTest = (tone: 'ok' | 'err', msg: string) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      unsubAuth();
+      setTestState({ tone, msg });
+    };
+
+    const unsubAuth = onGoogleAuthFailure(() => {
+      finishTest(
+        'err',
+        `❌ Google 拒絕此網址或金鑰（gm_authFailure）！請至 Google Cloud Console 的 API 金鑰「網站限制」加入：${window.location.origin}/*`
+      );
     });
+
+    const timer = window.setTimeout(() => {
+      finishTest(
+        'err',
+        `❌ Google 街景測試逾時！請確認此 Key 已啟用 Maps JavaScript API、綁定計費帳戶，並在網站限制加入 ${window.location.origin}/*`
+      );
+    }, 5500);
+
+    try {
+      const sv = new res.lib.StreetViewService();
+      sv.getPanorama({ location: { lat: 25.1319, lng: 121.7392 }, radius: 500 }, (data, status) => {
+        if (status === 'OK' && data?.location?.pano) {
+          finishTest(
+            'ok',
+            `✅ 連線成功！已取得基隆火車站真實 Google 街景（${data.location.description || data.location.pano}），現在步行與實景都會顯示真正 Google 街景！`
+          );
+        } else {
+          finishTest(
+            'err',
+            `❌ Google 回應錯誤碼：${status}（請確認此 Key 已啟用 Maps JavaScript API、綁定計費帳戶，且網站限制允許 ${window.location.origin}/*）`
+          );
+        }
+      });
+    } catch (err) {
+      finishTest('err', `❌ 測試街景失敗：${err instanceof Error ? err.message : String(err)}`);
+    }
   };
 
   return (

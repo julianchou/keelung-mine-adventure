@@ -1,5 +1,5 @@
 import { TransportMode } from '../types/game';
-import { loadGoogleRoutesLib } from './googleMapsLoader';
+import { hasGoogleAuthFailed, loadGoogleRoutesLib, onGoogleAuthFailure } from './googleMapsLoader';
 
 export interface RealRoadRoute {
   points: Array<[number, number]>;
@@ -49,11 +49,11 @@ export async function fetchRealRoadRoute(
   const cached = routeCache.get(cacheKey);
   if (cached) return cached;
 
-  // Priority 1: Try Google Maps DirectionsService if user entered an API Key
-  if (googleMapsApiKey.trim()) {
+  // Priority 1: Try Google Maps DirectionsService if user entered an API Key (strict 2.5s timeout, auto-fallback!)
+  if (googleMapsApiKey.trim() && !hasGoogleAuthFailed()) {
     try {
       const routesLib = await loadGoogleRoutesLib(googleMapsApiKey);
-      if (routesLib.ok && routesLib.DirectionsService) {
+      if (routesLib.ok && routesLib.DirectionsService && !hasGoogleAuthFailed()) {
         const svc = new routesLib.DirectionsService();
         const origin = { lat: waypoints[0][0], lng: waypoints[0][1] };
         const destination = {
@@ -66,33 +66,53 @@ export async function fetchRealRoadRoute(
         }));
 
         const gRoute = await new Promise<RealRoadRoute | null>((resolve) => {
-          svc.route(
-            {
-              origin,
-              destination,
-              waypoints: middle,
-              travelMode: mode === 'walk' ? 'WALKING' : 'DRIVING',
-            },
-            (res, status) => {
-              if (status === 'OK' && res?.routes?.[0]?.overview_path?.length) {
-                const pts: Array<[number, number]> = res.routes[0].overview_path.map((p) => [
-                  p.lat(),
-                  p.lng(),
-                ]);
-                const totalMeters = (res.routes[0].legs || []).reduce(
-                  (sum, leg) => sum + (leg.distance?.value || 0),
-                  0
-                );
-                resolve({
-                  points: pts,
-                  distanceKm: Math.max(0.2, totalMeters / 1000),
-                  source: 'google_directions',
-                });
-              } else {
-                resolve(null);
+          let settled = false;
+          const finish = (val: RealRoadRoute | null) => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(timer);
+            unsubAuth();
+            resolve(val);
+          };
+
+          const timer = window.setTimeout(() => finish(null), 2500);
+          const unsubAuth = onGoogleAuthFailure(() => finish(null));
+
+          try {
+            const maybePromise = svc.route(
+              {
+                origin,
+                destination,
+                waypoints: middle,
+                travelMode: mode === 'walk' ? 'WALKING' : 'DRIVING',
+              },
+              (res, status) => {
+                if (status === 'OK' && res?.routes?.[0]?.overview_path?.length) {
+                  const pts: Array<[number, number]> = res.routes[0].overview_path.map((p) => [
+                    p.lat(),
+                    p.lng(),
+                  ]);
+                  const totalMeters = (res.routes[0].legs || []).reduce(
+                    (sum, leg) => sum + (leg.distance?.value || 0),
+                    0
+                  );
+                  finish({
+                    points: pts,
+                    distanceKm: Math.max(0.2, totalMeters / 1000),
+                    source: 'google_directions',
+                  });
+                } else {
+                  finish(null);
+                }
               }
+            );
+            // Modern Google Maps v3 DirectionsService.route() may return a rejected Promise if Directions API is disabled/blocked!
+            if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === 'function') {
+              (maybePromise as Promise<unknown>).catch(() => finish(null));
             }
-          );
+          } catch {
+            finish(null);
+          }
         });
 
         if (gRoute && gRoute.points.length >= 2) {
